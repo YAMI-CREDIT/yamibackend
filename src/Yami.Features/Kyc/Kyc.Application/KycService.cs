@@ -1,19 +1,51 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 public class KycService : IKycService
 {
     private readonly KycDbContext _db;
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly ILogger<KycService> _logger;
 
-    public KycService(KycDbContext db, IServiceScopeFactory scopeFactory)
+    public KycService(
+        KycDbContext db,
+        IServiceScopeFactory scopeFactory,
+        ILogger<KycService> logger)
     {
         _db = db;
         _scopeFactory = scopeFactory;
+        _logger = logger;
     }
 
-    public async Task<KycVerificationResult> VerifyEntity(
-        Guid entityId, string entityType, string identityType, string identityNumber)
+    public async Task<KycVerificationResult> VerifyBusinessCac(
+        Guid businessId, string cacNumber)
+    {
+        return await StartVerification(businessId, "business", "cac", cacNumber, null);
+    }
+
+    public async Task<KycVerificationResult> VerifyUserNin(
+        Guid userId, string identityNumber, string name, DateOnly dateOfBirth, byte[] photo)
+    {
+        var submission = new IdentityVerificationSubmission(
+            identityNumber, name, dateOfBirth, photo);
+        return await StartVerification(userId, "user", "nin", identityNumber, submission);
+    }
+
+    public async Task<KycVerificationResult> VerifyUserBvn(
+        Guid userId, string identityNumber, string name, DateOnly dateOfBirth, byte[] photo)
+    {
+        var submission = new IdentityVerificationSubmission(
+            identityNumber, name, dateOfBirth, photo);
+        return await StartVerification(userId, "user", "bvn", identityNumber, submission);
+    }
+
+    private async Task<KycVerificationResult> StartVerification(
+        Guid entityId,
+        string entityType,
+        string identityType,
+        string identityNumber,
+        IdentityVerificationSubmission? identitySubmission)
     {
         // 1. Idempotency: if a verification is already in flight for this entity,
         //    don't restart verification, just confirm it's running.
@@ -22,6 +54,10 @@ public class KycService : IKycService
 
         if (inFlight)
         {
+            _logger.LogInformation(
+                "KYC verification already in progress for {EntityType} {EntityId}.",
+                entityType,
+                entityId);
             return new KycVerificationResult
             {
                 status = VerificationStatus.InProgress,
@@ -52,6 +88,10 @@ public class KycService : IKycService
             // Lost a race with a concurrent request: the filtered unique index
             // rejected the insert because another InProgress row now exists.
             // Safe to treat as "already in progress".
+            _logger.LogInformation(
+                "KYC verification request for {EntityType} {EntityId} lost a concurrency race; another verification is in progress.",
+                entityType,
+                entityId);
             return new KycVerificationResult
             {
                 status = VerificationStatus.InProgress,
@@ -59,12 +99,19 @@ public class KycService : IKycService
             };
         }
 
+        _logger.LogInformation(
+            "KYC verification {VerificationId} started for {EntityType} {EntityId} using {IdentityType}.",
+            verification.id,
+            entityType,
+            entityId,
+            identityType);
+
         // 3. Kick off the provider call WITHOUT awaiting it. The controller
         //    returns 202 immediately; the work continues after the response is
         //    sent. A fresh scope is required because the request scope (and its
         //    DbContexts) is disposed when the response completes.
-        _ = Task.Run(() => RunVerificationAsync(
-            verification.id, entityId, entityType, identityType, identityNumber));
+        _ = Task.Run(() => RunVerification(
+            verification.id, entityId, entityType, identityType, identityNumber, identitySubmission));
 
         return new KycVerificationResult
         {
@@ -85,8 +132,13 @@ public class KycService : IKycService
 
     // Runs after the response is sent. Resolves its own scoped services from a
     // fresh scope.
-    private async Task RunVerificationAsync(
-        Guid verificationId, Guid entityId, string entityType, string identityType, string identityNumber)
+    private async Task RunVerification(
+        Guid verificationId,
+        Guid entityId,
+        string entityType,
+        string identityType,
+        string identityNumber,
+        IdentityVerificationSubmission? identitySubmission)
     {
         // Scope creation is inside the try so that even a DI failure is
         // recorded as Error instead of leaving the attempt InProgress forever.
@@ -96,15 +148,73 @@ public class KycService : IKycService
             var kycDb = scope.ServiceProvider.GetRequiredService<KycDbContext>();
             var userService = scope.ServiceProvider.GetRequiredService<IUserService>();
             var businessService = scope.ServiceProvider.GetRequiredService<IBusinessService>();
-            var provider = scope.ServiceProvider.GetRequiredService<IKycProvider>();
 
-            // 4. Ask the provider.
-            var result = await provider.VerifyAsync(entityType, identityType, identityNumber);
+            EntityVerificationResult result;
+            if (entityType == "user")
+            {
+                if (identitySubmission is null)
+                {
+                    result = new EntityVerificationResult
+                    {
+                        status = VerificationStatus.Failed,
+                        message = $"A user identity submission is required for {identityType} verification."
+                    };
+                }
+                else
+                {
+                    var userProvider = scope.ServiceProvider
+                        .GetRequiredService<IUserVerificationProvider>();
+                    if (identityType == "bvn")
+                    {
+                        result = await userProvider.VerifyBvn(identitySubmission);
+                    }
+                    else if (identityType == "nin")
+                    {
+                        result = await userProvider.VerifyNin(identitySubmission);
+                    }
+                    else
+                    {
+                        result = new EntityVerificationResult
+                        {
+                            status = VerificationStatus.Failed,
+                            message = $"User identity type '{identityType}' is not supported."
+                        };
+                    }
+                }
+            }
+            else if (entityType == "business")
+            {
+                if (identityType == "cac")
+                {
+                    var businessProvider = scope.ServiceProvider
+                        .GetRequiredService<IBusinessVerificationProvider>();
+                    result = await businessProvider.VerifyCac(identityNumber);
+                }
+                else
+                {
+                    result = new EntityVerificationResult
+                    {
+                        status = VerificationStatus.Failed,
+                        message = $"Business identity type '{identityType}' is not supported."
+                    };
+                }
+            }
+            else
+            {
+                result = new EntityVerificationResult
+                {
+                    status = VerificationStatus.Failed,
+                    message = $"Entity type '{entityType}' is not supported."
+                };
+            }
 
             // 5. Record the outcome on the attempt.
             var verification = await kycDb.KycVerifications.FindAsync(verificationId);
             if (verification is null)
             {
+                _logger.LogWarning(
+                    "KYC verification {VerificationId} could not be found while recording its result.",
+                    verificationId);
                 return;
             }
 
@@ -118,6 +228,13 @@ public class KycService : IKycService
                 verification.failureReason = result.message;
             }
             await kycDb.SaveChangesAsync();
+
+            _logger.LogInformation(
+                "KYC verification {VerificationId} for {EntityType} {EntityId} completed with status {Status}.",
+                verificationId,
+                entityType,
+                entityId,
+                result.status);
 
             // 6. Flip the final outcome on the entity. Each module owns its own
             //    row: users write the Users flag, businesses the Businesses flag.
@@ -150,7 +267,12 @@ public class KycService : IKycService
             // A technical failure (provider down, timeout, DI, our own bug) is
             // NOT a verdict. The entity's verified flag must not change.
             // Mark the attempt Error so the client can simply retry.
-            Console.WriteLine($"KYC verification for entity {entityId} errored: {ex}");
+            _logger.LogError(
+                ex,
+                "KYC verification {VerificationId} for {EntityType} {EntityId} failed with a technical error.",
+                verificationId,
+                entityType,
+                entityId);
 
             try
             {
@@ -169,7 +291,10 @@ public class KycService : IKycService
             catch (Exception innerEx)
             {
                 // Last resort: the DB is also unavailable. Nothing more we can do.
-                Console.WriteLine($"Could not record KYC error for entity {entityId}: {innerEx.Message}");
+                _logger.LogError(
+                    innerEx,
+                    "Could not record the technical error for KYC verification {VerificationId}.",
+                    verificationId);
             }
         }
     }

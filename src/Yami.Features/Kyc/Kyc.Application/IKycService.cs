@@ -2,8 +2,12 @@
 // the provider or the DbContext directly.
 public interface IKycService
 {
-    Task<KycVerificationResult> VerifyEntity(
-        Guid entityId, string entityType, string identityType, string identityNumber);
+    Task<KycVerificationResult> VerifyBusinessCac(
+        Guid businessId, string cacNumber);
+    Task<KycVerificationResult> VerifyUserNin(
+        Guid userId, string identityNumber, string name, DateOnly dateOfBirth, byte[] photo);
+    Task<KycVerificationResult> VerifyUserBvn(
+        Guid userId, string identityNumber, string name, DateOnly dateOfBirth, byte[] photo);
     Task<KycVerification?> GetStatus(Guid entityId, string entityType);
 }
 

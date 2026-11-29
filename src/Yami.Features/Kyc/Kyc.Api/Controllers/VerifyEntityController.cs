@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Asp.Versioning;
 using Microsoft.AspNetCore.Http;
+using System.Globalization;
 
 [ApiController]
 [ApiVersion("1.0")]
@@ -12,7 +13,10 @@ public class VerifyEntityController : ControllerBase
     private readonly IUserService _userService;
     private readonly IBusinessService _businessService;
 
-    public VerifyEntityController(IKycService kycService, IUserService userService, IBusinessService businessService)
+    public VerifyEntityController(
+        IKycService kycService,
+        IUserService userService,
+        IBusinessService businessService)
     {
         _kycService = kycService;
         _userService = userService;
@@ -21,8 +25,10 @@ public class VerifyEntityController : ControllerBase
 
     [HttpPost("user")]
     [Authorize]         // Ensures the authorization middleware has run before the rest of the code continues
+    [Consumes("multipart/form-data")]
+    [RequestSizeLimit(6_000_000)]
     [ProducesResponseType(typeof(VerifyEntityResponse), StatusCodes.Status202Accepted)]
-    public async Task<IActionResult> VerifyUser([FromBody] VerifyUserRequest request)
+    public async Task<IActionResult> VerifyUser([FromForm] VerifyUserRequest request)
     {
         var sub = User.FindFirst("sub")?.Value;
 
@@ -59,8 +65,36 @@ public class VerifyEntityController : ControllerBase
         }
 
 
-        var result = await _kycService.VerifyEntity(
-            id, "user", identityType, identityNumber);
+        if (string.IsNullOrWhiteSpace(request.name)
+            || string.IsNullOrWhiteSpace(request.dateOfBirth)
+            || request.photo is null)
+        {
+            return BadRequest(new { error = "name, dateOfBirth, and photo are required for identity verification." });
+        }
+
+        if (request.photo.Length == 0 || request.photo.Length > 5_000_000)
+        {
+            return BadRequest(new { error = "photo must be a non-empty image no larger than 5 MB." });
+        }
+
+        if (!DateOnly.TryParseExact(
+            request.dateOfBirth,
+            ["dd-MM-yyyy"],
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.None,
+            out var dateOfBirth))
+        {
+            return BadRequest(new { error = "dateOfBirth must use dd-MM-yyyy format." });
+        }
+
+        await using var photoStream = request.photo.OpenReadStream();
+        using var photoBuffer = new MemoryStream();
+        await photoStream.CopyToAsync(photoBuffer);
+        var photo = photoBuffer.ToArray();
+
+        var result = identityType == "bvn"
+            ? await _kycService.VerifyUserBvn(id, identityNumber, request.name.Trim(), dateOfBirth, photo)
+            : await _kycService.VerifyUserNin(id, identityNumber, request.name.Trim(), dateOfBirth, photo);
 
         var response = new VerifyEntityResponse
         {
@@ -87,7 +121,6 @@ public class VerifyEntityController : ControllerBase
 
         // Resolve the authenticated user from the sub claim.
         var user = await _userService.GetUserBySub(sub);
-
         if (user is null)
         {
             return NotFound(new { error = "No user record found for the authenticated claim." });
@@ -114,16 +147,19 @@ public class VerifyEntityController : ControllerBase
             return Unauthorized(new { error = "You are not authorized to verify this business." });
         }
 
-        var result = await _kycService.VerifyEntity(
-            businessId, "business", "cac", cacNumber);
+        // var result = await _kycService.VerifyBusinessCac(
+        //     businessId, cacNumber);
+        // var response = new VerifyEntityResponse
+        // {
+        //     verificationStatus = result.status.ToString(),
+        //     message = result.message
+        // };
+        // return Accepted(response);
 
-        var response = new VerifyEntityResponse
+        return NotFound(new VerifyEntityResponse
         {
-            verificationStatus = result.status.ToString(),
-            message = result.message
-        };
-
-        // The provider runs in the background; So this endpoint always returns 202 once verification has started.
-        return Accepted(response);
+            verificationStatus = "NotConfigured",
+            message = "Business verification is not configured at this time."
+        });
     }
 }

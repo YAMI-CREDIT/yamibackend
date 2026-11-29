@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Amazon;
+using Amazon.Rekognition;
 
 public static class KycModule
 {
@@ -22,8 +24,14 @@ public static class KycModule
         services.AddDbContext<KycDbContext>(options =>
             options.UseNpgsql(connectionString));
 
-        // The external provider client.
-        services.AddScoped<IKycProvider, KycProvider>();
+        services.Configure<KycOptions>(configuration.GetSection("Kyc"));
+        services.AddHttpClient<IUserVerificationProvider, VeripineUserVerificationProvider>();
+        services.AddScoped<IBusinessVerificationProvider, BusinessVerificationProvider>();
+        services.AddSingleton<IAmazonRekognition>(_ =>
+        {
+            var region = configuration["Kyc:AwsRegion"] ?? "eu-west-2";
+            return new AmazonRekognitionClient(RegionEndpoint.GetBySystemName(region));
+        });
 
         services.AddScoped<IKycService, KycService>();
 
