@@ -47,7 +47,33 @@ public class KycService : IKycService
         string identityNumber,
         IdentityVerificationSubmission? identitySubmission)
     {
-        // 1. Idempotency: if a verification is already in flight for this entity,
+        // 1. If the entity is already verified, do not create or run another attempt.
+        using (var scope = _scopeFactory.CreateScope())
+        {
+            bool alreadyVerified = entityType switch
+            {
+                "user" => (await scope.ServiceProvider
+                    .GetRequiredService<IUserService>().GetUser(entityId))?.verified == true,
+                "business" => (await scope.ServiceProvider
+                    .GetRequiredService<IBusinessService>().GetBusiness(entityId))?.verified == true,
+                _ => false
+            };
+
+            if (alreadyVerified)
+            {
+                _logger.LogInformation(
+                    "KYC verification skipped because {EntityType} {EntityId} is already verified.",
+                    entityType,
+                    entityId);
+                return new KycVerificationResult
+                {
+                    status = VerificationStatus.Verified,
+                    message = "Entity is already verified."
+                };
+            }
+        }
+
+        // 2. Idempotency: if a verification is already in flight for this entity,
         //    don't restart verification, just confirm it's running.
         var inFlight = await _db.KycVerifications
             .AnyAsync(k => k.entityId == entityId && k.status == VerificationStatus.InProgress);
@@ -65,7 +91,7 @@ public class KycService : IKycService
             };
         }
 
-        // 2. Persist the attempt as InProgress if verification not already in Progress,
+        // 3. Persist the attempt as InProgress if verification not already in Progress,
         //  so a poll right after the kyc initiation has something to read.
         var verification = new KycVerification
         {
@@ -106,7 +132,7 @@ public class KycService : IKycService
             entityId,
             identityType);
 
-        // 3. Kick off the provider call WITHOUT awaiting it. The controller
+        // 4. Kick off the provider call WITHOUT awaiting it. The controller
         //    returns 202 immediately; the work continues after the response is
         //    sent. A fresh scope is required because the request scope (and its
         //    DbContexts) is disposed when the response completes.
