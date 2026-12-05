@@ -66,9 +66,10 @@ public class VeripineUserVerificationProvider : IUserVerificationProvider
         if (!response.IsSuccessStatusCode)
         {
             _logger.LogWarning(
-                "Veripine {IdentityType} verification returned HTTP status {StatusCode}.",
+                "Veripine {IdentityType} verification returned HTTP status {StatusCode}: {ResponseBody}.",
                 identityType,
-                response.StatusCode);
+                response.StatusCode,
+                await response.Content.ReadAsStringAsync());
         }
         response.EnsureSuccessStatusCode();
         await using var responseStream = await response.Content.ReadAsStreamAsync();
