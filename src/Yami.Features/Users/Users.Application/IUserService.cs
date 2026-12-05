@@ -14,7 +14,7 @@ public interface IUserService
     Task<User?> GetUserBySub(string sub);
     Task<User?> GetUserByPhone(string phone);
     Task<Invitation?> GetPendingInvitationByPhone(string phone);
-    Task<bool> SetVerified(Guid id, bool verified);
+    Task<bool> SetVerified(Guid id, bool verified, string? dateOfBirth = null);
     Task<Invitation?> InviteToAgreement(string phone, Guid agreementId, Guid invitedBy, Guid preAllocatedId);
     Task<bool> InviteByPhone(string phone, Guid invitedBy);
     Task<bool> InviteByEmail(string email, Guid invitedBy);

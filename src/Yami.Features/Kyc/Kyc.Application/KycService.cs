@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using System.Globalization;
 
 public class KycService : IKycService
 {
@@ -268,7 +269,9 @@ public class KycService : IKycService
             {
                 if (entityType == "user")
                 {
-                    await userService.SetVerified(entityId, true);
+                    var dateOfBirth = identitySubmission?.DateOfBirth
+                        .ToString("dd-MM-yyyy", CultureInfo.InvariantCulture);
+                    await userService.SetVerified(entityId, true, dateOfBirth);
                 }
                 else
                 {

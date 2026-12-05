@@ -150,7 +150,7 @@ public class UserService : IUserService
 
     // Flips the user's final verification outcome. Returns false if the user
     // doesn't exist. The Kyc module calls this with the provider's result.
-    public async Task<bool> SetVerified(Guid id, bool verified)
+    public async Task<bool> SetVerified(Guid id, bool verified, string? dateOfBirth = null)
     {
         var user = await _db.Users.FindAsync(id);
         if (user is null)
@@ -159,10 +159,15 @@ public class UserService : IUserService
         }
 
         user.verified = verified;
+        if (verified && dateOfBirth is not null)
+        {
+            user.dateOfBirth = dateOfBirth;
+        }
         await _db.SaveChangesAsync();
         _logger.LogInformation(
-            "Verification state updated for user {UserId}.",
-            id);
+            "Verification state updated for user {UserId}. Date of birth {DobUpdateStatus}.",
+            id,
+            verified && dateOfBirth is not null ? "was set" : "was not changed");
         return true;
     }
 
