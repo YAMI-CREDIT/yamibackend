@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Asp.Versioning;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 using System.Globalization;
 
 [ApiController]
@@ -12,15 +13,18 @@ public class VerifyEntityController : ControllerBase
     private readonly IKycService _kycService;
     private readonly IUserService _userService;
     private readonly IBusinessService _businessService;
+    private readonly ILogger<VerifyEntityController> _logger;
 
     public VerifyEntityController(
         IKycService kycService,
         IUserService userService,
-        IBusinessService businessService)
+        IBusinessService businessService,
+        ILogger<VerifyEntityController> logger)
     {
         _kycService = kycService;
         _userService = userService;
         _businessService = businessService;
+        _logger = logger;
     }
 
     [HttpPost("user")]
@@ -28,8 +32,15 @@ public class VerifyEntityController : ControllerBase
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(6_000_000)]
     [ProducesResponseType(typeof(VerifyEntityResponse), StatusCodes.Status202Accepted)]
-    public async Task<IActionResult> VerifyUser([FromForm] VerifyUserRequest request)
+    public async Task<IActionResult> VerifyUser(
+        [FromForm] VerifyUserRequest request,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey)
     {
+        if (!string.IsNullOrEmpty(idempotencyKey))
+        {
+            _logger.LogDebug("Idempotency-Key {IdempotencyKey} received on VerifyUser.", idempotencyKey);
+        }
+
         var sub = User.FindFirst("sub")?.Value;
 
         if (sub is null)
@@ -109,8 +120,15 @@ public class VerifyEntityController : ControllerBase
     [HttpPost("business")]
     [Authorize]         // Ensures the authorization middleware has run before the rest of the code continues
     [ProducesResponseType(typeof(VerifyEntityResponse), StatusCodes.Status202Accepted)]
-    public async Task<IActionResult> VerifyBusiness([FromBody] VerifyBusinessRequest request)
+    public async Task<IActionResult> VerifyBusiness(
+        [FromBody] VerifyBusinessRequest request,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey)
     {
+        if (!string.IsNullOrEmpty(idempotencyKey))
+        {
+            _logger.LogDebug("Idempotency-Key {IdempotencyKey} received on VerifyBusiness.", idempotencyKey);
+        }
+
         // These come from the verified ID token's claims, not from the request body.
         var sub = User.FindFirst("sub")?.Value;
 

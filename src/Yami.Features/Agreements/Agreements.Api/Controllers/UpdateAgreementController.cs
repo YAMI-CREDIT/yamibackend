@@ -2,6 +2,7 @@ using Asp.Versioning;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
 
 [ApiController]
 [ApiVersion("1.0")]
@@ -11,22 +12,32 @@ public class UpdateAgreementController : ControllerBase
     private readonly IAgreementService _agreementService;
     private readonly IUserService _userService;
     private readonly IAgreementNotificationService _agreementNotificationService;
+    private readonly ILogger<UpdateAgreementController> _logger;
 
     public UpdateAgreementController(
         IAgreementService agreementService,
         IUserService userService,
-        IAgreementNotificationService agreementNotificationService)
+        IAgreementNotificationService agreementNotificationService,
+        ILogger<UpdateAgreementController> logger)
     {
         _agreementService = agreementService;
         _userService = userService;
         _agreementNotificationService = agreementNotificationService;
+        _logger = logger;
     }
 
     [HttpPost("accept")]
     [Authorize]
     [ProducesResponseType(typeof(AcceptAgreementResponse), StatusCodes.Status200OK)]
-    public async Task<IActionResult> AcceptAgreement([FromBody] UpdateAgreementStatusRequest request)
+    public async Task<IActionResult> AcceptAgreement(
+        [FromBody] UpdateAgreementStatusRequest request,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey)
     {
+        if (!string.IsNullOrEmpty(idempotencyKey))
+        {
+            _logger.LogDebug("Idempotency-Key {IdempotencyKey} received on AcceptAgreement.", idempotencyKey);
+        }
+
         var sub = User.FindFirst("sub")?.Value;
 
         if (string.IsNullOrWhiteSpace(sub))
@@ -202,8 +213,15 @@ public class UpdateAgreementController : ControllerBase
     [HttpPost("reject")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
-    public async Task<IActionResult> RejectAgreement([FromBody] UpdateAgreementStatusRequest request)
+    public async Task<IActionResult> RejectAgreement(
+        [FromBody] UpdateAgreementStatusRequest request,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey)
     {
+        if (!string.IsNullOrEmpty(idempotencyKey))
+        {
+            _logger.LogDebug("Idempotency-Key {IdempotencyKey} received on RejectAgreement.", idempotencyKey);
+        }
+
         var sub = User.FindFirst("sub")?.Value;
         if (string.IsNullOrWhiteSpace(sub))
         {
