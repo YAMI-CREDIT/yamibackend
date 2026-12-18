@@ -24,8 +24,11 @@ public static class KycModule
         services.AddDbContext<KycDbContext>(options =>
             options.UseNpgsql(connectionString));
 
+        services.AddMemoryCache();
         services.Configure<KycOptions>(configuration.GetSection("Kyc"));
+        services.Configure<RekognitionOptions>(configuration.GetSection("Kyc"));
         services.AddHttpClient<IUserVerificationProvider, VeripineUserVerificationProvider>();
+        services.AddScoped<IRekognitionProvider, RekognitionProvider>();
         services.AddScoped<IBusinessVerificationProvider, BusinessVerificationProvider>();
         services.AddSingleton<IAmazonRekognition>(_ =>
         {

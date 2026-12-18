@@ -3,7 +3,6 @@ using Microsoft.AspNetCore.Mvc;
 using Asp.Versioning;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
-using System.Globalization;
 
 [ApiController]
 [ApiVersion("1.0")]
@@ -27,18 +26,34 @@ public class VerifyEntityController : ControllerBase
         _logger = logger;
     }
 
-    [HttpPost("user")]
-    [Authorize]         // Ensures the authorization middleware has run before the rest of the code continues
+    [HttpPost("nin-search")]
+    [Authorize]
+    [ProducesResponseType(typeof(IdentitySearchResponse), StatusCodes.Status200OK)]
+    public Task<IActionResult> SearchNin(
+        [FromBody] IdentitySearchRequest request,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey) =>
+        SearchIdentity(request, "nin", idempotencyKey);
+
+    [HttpPost("bvn-search")]
+    [Authorize]
+    [ProducesResponseType(typeof(IdentitySearchResponse), StatusCodes.Status200OK)]
+    public Task<IActionResult> SearchBvn(
+        [FromBody] IdentitySearchRequest request,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey) =>
+        SearchIdentity(request, "bvn", idempotencyKey);
+
+    [HttpPost("photo-verification")]
+    [Authorize]
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(6_000_000)]
-    [ProducesResponseType(typeof(VerifyEntityResponse), StatusCodes.Status202Accepted)]
-    public async Task<IActionResult> VerifyUser(
-        [FromForm] VerifyUserRequest request,
+    [ProducesResponseType(typeof(VerifyEntityResponse), StatusCodes.Status200OK)]
+    public async Task<IActionResult> VerifyPhoto(
+        [FromForm] VerifyPhotoRequest request,
         [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey)
     {
         if (!string.IsNullOrEmpty(idempotencyKey))
         {
-            _logger.LogDebug("Idempotency-Key {IdempotencyKey} received on VerifyUser.", idempotencyKey);
+            _logger.LogDebug("Idempotency-Key {IdempotencyKey} received on photo verification.", idempotencyKey);
         }
 
         var sub = User.FindFirst("sub")?.Value;
@@ -55,66 +70,72 @@ public class VerifyEntityController : ControllerBase
             return NotFound(new { error = "No user record found for the authenticated claim." });
         }
 
-        if (user.userSubId != sub)
+        if (request.searchId == Guid.Empty || request.photo is null
+            || request.photo.Length == 0 || request.photo.Length > 5_000_000)
         {
-            return Unauthorized(new { error = "The authenticated user does not match the record." });
-        }
-
-        var id = user.id;
-        string identityType = request.identityType;
-        string identityNumber = request.identityNumber;
-
-        if (string.IsNullOrWhiteSpace(identityType) || string.IsNullOrWhiteSpace(identityNumber))
-        {
-            return BadRequest(new { error = "identityType (nin/bvn) and identityNumber are required to verify a user." });
-        }
-
-        if (identityType != "nin" && identityType != "bvn")
-        {
-            return BadRequest(new {
-                error = $"Invalid identity type for user: {identityType}. Allowed types: 'nin', 'bvn'." });
-        }
-
-
-        if (string.IsNullOrWhiteSpace(request.name)
-            || string.IsNullOrWhiteSpace(request.dateOfBirth)
-            || request.photo is null)
-        {
-            return BadRequest(new { error = "name, dateOfBirth, and photo are required for identity verification." });
-        }
-
-        if (request.photo.Length == 0 || request.photo.Length > 5_000_000)
-        {
-            return BadRequest(new { error = "photo must be a non-empty image no larger than 5 MB." });
-        }
-
-        if (!DateOnly.TryParseExact(
-            request.dateOfBirth,
-            ["dd-MM-yyyy"],
-            CultureInfo.InvariantCulture,
-            DateTimeStyles.None,
-            out var dateOfBirth))
-        {
-            return BadRequest(new { error = "dateOfBirth must use dd-MM-yyyy format." });
+            return BadRequest(new { error = "A valid searchId and photo no larger than 5 MB are required." });
         }
 
         await using var photoStream = request.photo.OpenReadStream();
         using var photoBuffer = new MemoryStream();
         await photoStream.CopyToAsync(photoBuffer);
-        var photo = photoBuffer.ToArray();
 
-        var result = identityType == "bvn"
-            ? await _kycService.VerifyUserBvn(id, identityNumber, request.name.Trim(), dateOfBirth, photo)
-            : await _kycService.VerifyUserNin(id, identityNumber, request.name.Trim(), dateOfBirth, photo);
+        var result = await _kycService.VerifyPhoto(user.id, request.searchId, photoBuffer.ToArray());
+        if (result is null)
+        {
+            return NotFound(new { error = "The identity search was not found, has expired, or was already used." });
+        }
 
-        var response = new VerifyEntityResponse
+        return Ok(new VerifyEntityResponse
         {
             verificationStatus = result.status.ToString(),
             message = result.message
-        };
+        });
+    }
 
-        // The provider runs in the background; So this endpoint always returns 202 once verification has started.
-        return Accepted(response);
+    private async Task<IActionResult> SearchIdentity(
+        IdentitySearchRequest request,
+        string identityType,
+        string? idempotencyKey)
+    {
+        if (!string.IsNullOrEmpty(idempotencyKey))
+        {
+            _logger.LogDebug(
+                "Idempotency-Key {IdempotencyKey} received on {IdentityType} search.",
+                idempotencyKey,
+                identityType);
+        }
+
+        var sub = User.FindFirst("sub")?.Value;
+        if (string.IsNullOrWhiteSpace(sub))
+        {
+            return Unauthorized(new { error = "sub cannot be empty. Unable to verify the auth claim." });
+        }
+
+        var user = await _userService.GetUserBySub(sub);
+        if (user is null)
+        {
+            return NotFound(new { error = "No user record found for the authenticated claim." });
+        }
+
+        var result = identityType == "nin"
+            ? await _kycService.SearchUserNin(user.id, request.identityNumber)
+            : await _kycService.SearchUserBvn(user.id, request.identityNumber);
+
+        if (result.Result is null)
+        {
+            return UnprocessableEntity(new
+            {
+                error = result.Message ?? $"The {identityType.ToUpperInvariant()} record could not be retrieved."
+            });
+        }
+
+        return Ok(new IdentitySearchResponse(
+            result.Result.SearchId,
+            result.Result.IdentityType,
+            result.Result.FirstName,
+            result.Result.LastName,
+            result.Result.DateOfBirth));
     }
 
     [HttpPost("business")]

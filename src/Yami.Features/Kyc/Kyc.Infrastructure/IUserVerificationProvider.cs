@@ -1,11 +1,15 @@
 public interface IUserVerificationProvider
 {
-    Task<EntityVerificationResult> VerifyNin(IdentityVerificationSubmission submission);
-    Task<EntityVerificationResult> VerifyBvn(IdentityVerificationSubmission submission);
+    Task<IdentityProfileSearchResult> SearchNin(string identityNumber);
+    Task<IdentityProfileSearchResult> SearchBvn(string identityNumber);
 }
 
-public sealed record IdentityVerificationSubmission(
-    string IdentityNumber,
-    string Name,
+public sealed record IdentityProfileSearchResult(
+    IdentityProfileResult? Profile,
+    string? Message);
+
+public sealed record IdentityProfileResult(
+    string FirstName,
+    string LastName,
     DateOnly DateOfBirth,
     byte[] Photo);

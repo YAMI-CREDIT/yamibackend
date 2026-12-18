@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Npgsql;
 using System.Globalization;
 
 public class KycService : IKycService
@@ -8,57 +10,207 @@ public class KycService : IKycService
     private readonly KycDbContext _db;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<KycService> _logger;
+    private readonly IUserVerificationProvider _userVerificationProvider;
+    private readonly IRekognitionProvider _rekognitionProvider;
+    private readonly IMemoryCache _searchCache;
+    private readonly object _searchCacheLock = new();
 
     public KycService(
         KycDbContext db,
         IServiceScopeFactory scopeFactory,
-        ILogger<KycService> logger)
+        ILogger<KycService> logger,
+        IUserVerificationProvider userVerificationProvider,
+        IRekognitionProvider rekognitionProvider,
+        IMemoryCache searchCache)
     {
         _db = db;
         _scopeFactory = scopeFactory;
         _logger = logger;
+        _userVerificationProvider = userVerificationProvider;
+        _rekognitionProvider = rekognitionProvider;
+        _searchCache = searchCache;
     }
+
+    public Task<IdentitySearchOutcome> SearchUserNin(Guid userId, string identityNumber) =>
+        SearchUserIdentity(userId, identityNumber, "nin");
+
+    public Task<IdentitySearchOutcome> SearchUserBvn(Guid userId, string identityNumber) =>
+        SearchUserIdentity(userId, identityNumber, "bvn");
+
+    public async Task<KycVerificationResult?> VerifyPhoto(
+        Guid userId,
+        Guid searchId,
+        byte[] photo)
+    {
+        var cached = TakeIdentitySearch(userId, searchId);
+        if (cached is null)
+        {
+            return null;
+        }
+
+        var hasSingleFace = HasSupportedImageSignature(photo)
+            && await _rekognitionProvider.HasSingleFace(photo);
+        var matched = hasSingleFace
+            && await _rekognitionProvider.FacesMatch(cached.Profile.Photo, photo);
+        var status = matched ? VerificationStatus.Verified : VerificationStatus.Failed;
+
+        var verification = await _db.KycVerifications
+            .FirstOrDefaultAsync(record => record.id == searchId
+                && record.entityId == userId
+                && record.entityType == "user"
+                && record.status == VerificationStatus.InProgress);
+
+        if (verification is null)
+        {
+            return null;
+        }
+
+        verification.status = status;
+        verification.failureReason = matched
+            ? null
+            : "The captured photo did not match the identity record.";
+        verification.completedAt = DateTime.UtcNow;
+        await _db.SaveChangesAsync();
+
+        if (matched)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var userService = scope.ServiceProvider.GetRequiredService<IUserService>();
+            await userService.SetVerified(
+                userId,
+                true,
+                cached.Profile.DateOfBirth.ToString("dd-MM-yyyy", CultureInfo.InvariantCulture));
+        }
+
+        return new KycVerificationResult
+        {
+            status = status,
+            message = matched
+                ? "The identity record and captured face were successfully verified."
+                : "The captured photo did not match the identity record or did not contain exactly one face."
+        };
+    }
+
+    private async Task<IdentitySearchOutcome> SearchUserIdentity(
+        Guid userId,
+        string identityNumber,
+        string identityType)
+    {
+        var search = identityType == "nin"
+            ? await _userVerificationProvider.SearchNin(identityNumber)
+            : await _userVerificationProvider.SearchBvn(identityNumber);
+        if (search.Profile is null)
+        {
+            return new IdentitySearchOutcome(null, search.Message);
+        }
+
+        var profile = search.Profile;
+        var verification = await _db.KycVerifications
+            .FirstOrDefaultAsync(record => record.entityId == userId
+                && record.entityType == "user"
+                && record.status == VerificationStatus.InProgress);
+        var searchId = verification?.id ?? Guid.NewGuid();
+        var now = DateTime.UtcNow;
+
+        if (verification is null)
+        {
+            verification = new KycVerification
+            {
+                id = searchId,
+                entityId = userId,
+                entityType = "user",
+                identityType = identityType,
+                identityNumber = identityNumber,
+                status = VerificationStatus.InProgress,
+                createdAt = now
+            };
+            _db.KycVerifications.Add(verification);
+        }
+        else
+        {
+            verification.identityType = identityType;
+            verification.identityNumber = identityNumber;
+            verification.failureReason = null;
+            verification.createdAt = now;
+            verification.completedAt = null;
+        }
+
+        try
+        {
+            await _db.SaveChangesAsync();
+        }
+        catch (DbUpdateException exception) when (
+            exception.GetBaseException() is PostgresException postgresException
+            && postgresException.SqlState == PostgresErrorCodes.UniqueViolation)
+        {
+            _db.Entry(verification).State = EntityState.Detached;
+            _logger.LogInformation(
+                "Identity search for user {UserId} lost a race because verification is already in progress.",
+                userId);
+            return new IdentitySearchOutcome(null, "A verification is already in progress. Please try again shortly.");
+        }
+
+        _searchCache.Set(
+            $"kyc:identity-search:{searchId:N}",
+            new CachedIdentitySearch(userId, identityType, identityNumber, profile),
+            TimeSpan.FromMinutes(10));
+
+        return new IdentitySearchOutcome(
+            new IdentitySearchResult(
+                searchId,
+                identityType,
+                profile.FirstName,
+                profile.LastName,
+                profile.DateOfBirth),
+            null);
+    }
+
+    private CachedIdentitySearch? TakeIdentitySearch(Guid userId, Guid searchId)
+    {
+        lock (_searchCacheLock)
+        {
+            var cacheKey = $"kyc:identity-search:{searchId:N}";
+            if (!_searchCache.TryGetValue<CachedIdentitySearch>(cacheKey, out var cached)
+                || cached is null
+                || cached.UserId != userId)
+            {
+                return null;
+            }
+
+            _searchCache.Remove(cacheKey);
+            return cached;
+        }
+    }
+
+    private static bool HasSupportedImageSignature(byte[] bytes) =>
+        (bytes.Length >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff)
+        || (bytes.Length >= 8
+            && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4e && bytes[3] == 0x47
+            && bytes[4] == 0x0d && bytes[5] == 0x0a && bytes[6] == 0x1a && bytes[7] == 0x0a);
+
+    private sealed record CachedIdentitySearch(
+        Guid UserId,
+        string IdentityType,
+        string IdentityNumber,
+        IdentityProfileResult Profile);
 
     public async Task<KycVerificationResult> VerifyBusinessCac(
         Guid businessId, string cacNumber)
     {
-        return await StartVerification(businessId, "business", "cac", cacNumber, null);
-    }
-
-    public async Task<KycVerificationResult> VerifyUserNin(
-        Guid userId, string identityNumber, string name, DateOnly dateOfBirth, byte[] photo)
-    {
-        var submission = new IdentityVerificationSubmission(
-            identityNumber, name, dateOfBirth, photo);
-        return await StartVerification(userId, "user", "nin", identityNumber, submission);
-    }
-
-    public async Task<KycVerificationResult> VerifyUserBvn(
-        Guid userId, string identityNumber, string name, DateOnly dateOfBirth, byte[] photo)
-    {
-        var submission = new IdentityVerificationSubmission(
-            identityNumber, name, dateOfBirth, photo);
-        return await StartVerification(userId, "user", "bvn", identityNumber, submission);
+        return await StartVerification(businessId, "business", "cac", cacNumber);
     }
 
     private async Task<KycVerificationResult> StartVerification(
         Guid entityId,
         string entityType,
         string identityType,
-        string identityNumber,
-        IdentityVerificationSubmission? identitySubmission)
+        string identityNumber)
     {
         // 1. If the entity is already verified, do not create or run another attempt.
         using (var scope = _scopeFactory.CreateScope())
         {
-            bool alreadyVerified = entityType switch
-            {
-                "user" => (await scope.ServiceProvider
-                    .GetRequiredService<IUserService>().GetUser(entityId))?.verified == true,
-                "business" => (await scope.ServiceProvider
-                    .GetRequiredService<IBusinessService>().GetBusiness(entityId))?.verified == true,
-                _ => false
-            };
+            bool alreadyVerified = (await scope.ServiceProvider
+                .GetRequiredService<IBusinessService>().GetBusiness(entityId))?.verified == true;
 
             if (alreadyVerified)
             {
@@ -138,7 +290,7 @@ public class KycService : IKycService
         //    sent. A fresh scope is required because the request scope (and its
         //    DbContexts) is disposed when the response completes.
         _ = Task.Run(() => RunVerification(
-            verification.id, entityId, entityType, identityType, identityNumber, identitySubmission));
+            verification.id, entityId, entityType, identityType, identityNumber));
 
         return new KycVerificationResult
         {
@@ -164,8 +316,7 @@ public class KycService : IKycService
         Guid entityId,
         string entityType,
         string identityType,
-        string identityNumber,
-        IdentityVerificationSubmission? identitySubmission)
+        string identityNumber)
     {
         // Scope creation is inside the try so that even a DI failure is
         // recorded as Error instead of leaving the attempt InProgress forever.
@@ -173,65 +324,21 @@ public class KycService : IKycService
         {
             using var scope = _scopeFactory.CreateScope();
             var kycDb = scope.ServiceProvider.GetRequiredService<KycDbContext>();
-            var userService = scope.ServiceProvider.GetRequiredService<IUserService>();
             var businessService = scope.ServiceProvider.GetRequiredService<IBusinessService>();
 
             EntityVerificationResult result;
-            if (entityType == "user")
+            if (identityType == "cac")
             {
-                if (identitySubmission is null)
-                {
-                    result = new EntityVerificationResult
-                    {
-                        status = VerificationStatus.Failed,
-                        message = $"A user identity submission is required for {identityType} verification."
-                    };
-                }
-                else
-                {
-                    var userProvider = scope.ServiceProvider
-                        .GetRequiredService<IUserVerificationProvider>();
-                    if (identityType == "bvn")
-                    {
-                        result = await userProvider.VerifyBvn(identitySubmission);
-                    }
-                    else if (identityType == "nin")
-                    {
-                        result = await userProvider.VerifyNin(identitySubmission);
-                    }
-                    else
-                    {
-                        result = new EntityVerificationResult
-                        {
-                            status = VerificationStatus.Failed,
-                            message = $"User identity type '{identityType}' is not supported."
-                        };
-                    }
-                }
-            }
-            else if (entityType == "business")
-            {
-                if (identityType == "cac")
-                {
-                    var businessProvider = scope.ServiceProvider
-                        .GetRequiredService<IBusinessVerificationProvider>();
-                    result = await businessProvider.VerifyCac(identityNumber);
-                }
-                else
-                {
-                    result = new EntityVerificationResult
-                    {
-                        status = VerificationStatus.Failed,
-                        message = $"Business identity type '{identityType}' is not supported."
-                    };
-                }
+                var businessProvider = scope.ServiceProvider
+                    .GetRequiredService<IBusinessVerificationProvider>();
+                result = await businessProvider.VerifyCac(identityNumber);
             }
             else
             {
                 result = new EntityVerificationResult
                 {
                     status = VerificationStatus.Failed,
-                    message = $"Entity type '{entityType}' is not supported."
+                    message = $"Business identity type '{identityType}' is not supported."
                 };
             }
 
@@ -263,31 +370,14 @@ public class KycService : IKycService
                 entityId,
                 result.status);
 
-            // 6. Flip the final outcome on the entity. Each module owns its own
-            //    row: users write the Users flag, businesses the Businesses flag.
+            // 6. Update the business verification flag after recording the outcome.
             if (result.status == VerificationStatus.Verified)
             {
-                if (entityType == "user")
-                {
-                    var dateOfBirth = identitySubmission?.DateOfBirth
-                        .ToString("dd-MM-yyyy", CultureInfo.InvariantCulture);
-                    await userService.SetVerified(entityId, true, dateOfBirth);
-                }
-                else
-                {
-                    await businessService.SetVerified(entityId, true);
-                }
+                await businessService.SetVerified(entityId, true);
             }
             else if (result.status == VerificationStatus.Failed)
             {
-                if (entityType == "user")
-                {
-                    await userService.SetVerified(entityId, false);
-                }
-                else
-                {
-                    await businessService.SetVerified(entityId, false);
-                }
+                await businessService.SetVerified(entityId, false);
             }
             // Error: no verdict was reached, so the entity's flag is left alone.
         }

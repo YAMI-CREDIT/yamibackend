@@ -1,8 +1,6 @@
 using System.Globalization;
 using System.Net.Http.Json;
 using System.Text.Json;
-using Amazon.Rekognition;
-using Amazon.Rekognition.Model;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -11,54 +9,46 @@ public sealed class KycOptions
     public string VeripineApiKey { get; set; } = string.Empty;
     public string VeripineNinEndpoint { get; set; } = "https://veripine.com/api/nin-verification";
     public string VeripineBvnEndpoint { get; set; } = "https://veripine.com/api/bvn-verification";
-    public string AwsRegion { get; set; } = "eu-west-2";
-    public float FaceComparisonThreshold { get; set; } = 80f;
 }
 
 public class VeripineUserVerificationProvider : IUserVerificationProvider
 {
     private readonly HttpClient _httpClient;
-    private readonly IAmazonRekognition _rekognition;
     private readonly KycOptions _options;
     private readonly ILogger<VeripineUserVerificationProvider> _logger;
 
     public VeripineUserVerificationProvider(
         HttpClient httpClient,
-        IAmazonRekognition rekognition,
         IOptions<KycOptions> options,
         ILogger<VeripineUserVerificationProvider> logger)
     {
         _httpClient = httpClient;
-        _rekognition = rekognition;
         _options = options.Value;
         _logger = logger;
     }
 
-    public Task<EntityVerificationResult> VerifyNin(IdentityVerificationSubmission submission) =>
-        VerifyIdentity(submission, isBvn: false);
+    public Task<IdentityProfileSearchResult> SearchNin(string identityNumber) =>
+        SearchIdentity(identityNumber, isBvn: false);
 
-    public Task<EntityVerificationResult> VerifyBvn(IdentityVerificationSubmission submission) =>
-        VerifyIdentity(submission, isBvn: true);
+    public Task<IdentityProfileSearchResult> SearchBvn(string identityNumber) =>
+        SearchIdentity(identityNumber, isBvn: true);
 
-    private async Task<EntityVerificationResult> VerifyIdentity(
-        IdentityVerificationSubmission submission,
-        bool isBvn)
+    private async Task<IdentityProfileSearchResult> SearchIdentity(string identityNumber, bool isBvn)
     {
-        var identityType = isBvn ? "BVN" : "NIN";
-
         if (string.IsNullOrWhiteSpace(_options.VeripineApiKey))
         {
             throw new InvalidOperationException("Kyc:VeripineApiKey is not configured.");
         }
 
-        object verificationRequest = isBvn
-            ? new { bvn = submission.IdentityNumber, consent = true }
-            : new { nin = submission.IdentityNumber, consent = true };
+        var identityType = isBvn ? "BVN" : "NIN";
+        object searchRequest = isBvn
+            ? new { bvn = identityNumber, consent = true }
+            : new { nin = identityNumber, consent = true };
         using var request = new HttpRequestMessage(
             HttpMethod.Post,
             isBvn ? _options.VeripineBvnEndpoint : _options.VeripineNinEndpoint)
         {
-            Content = JsonContent.Create(verificationRequest)
+            Content = JsonContent.Create(searchRequest)
         };
         request.Headers.TryAddWithoutValidation("x-api-key", _options.VeripineApiKey);
 
@@ -66,129 +56,85 @@ public class VeripineUserVerificationProvider : IUserVerificationProvider
         if (!response.IsSuccessStatusCode)
         {
             _logger.LogWarning(
-                "Veripine {IdentityType} verification returned HTTP status {StatusCode}: {ResponseBody}.",
+                "Veripine {IdentityType} search returned HTTP status {StatusCode}.",
                 identityType,
-                response.StatusCode,
-                await response.Content.ReadAsStringAsync());
+                response.StatusCode);
         }
         response.EnsureSuccessStatusCode();
+
         await using var responseStream = await response.Content.ReadAsStreamAsync();
         using var document = await JsonDocument.ParseAsync(responseStream);
-
+        
         var root = document.RootElement;
         if (!TryGetPropertyValue(root, "status", out var status)
             || !string.Equals(status, "success", StringComparison.OrdinalIgnoreCase))
         {
-            return VerificationFailed(GetPropertyValue(root, "message") ?? $"{identityType} verification was rejected by Veripine.");
+            var message = GetPropertyValue(root, "message");
+            return new IdentityProfileSearchResult(null, string.IsNullOrWhiteSpace(message)
+                ? $"The {identityType} record could not be found or verified by the provider."
+                : message);
         }
 
         if (!root.TryGetProperty("data", out var responseData)
             || !responseData.TryGetProperty("data", out var profile)
             || profile.ValueKind != JsonValueKind.Object)
         {
-            return VerificationFailed($"Veripine returned an unrecognized {identityType} data structure.");
+            return new IdentityProfileSearchResult(null, $"The provider returned an unrecognized {identityType} response.");
         }
 
         var firstName = GetPropertyValue(profile, isBvn ? "firstName" : "firstname");
-        var surname = GetPropertyValue(profile, isBvn ? "lastName" : "surname");
-        var birthDateValue = GetPropertyValue(profile, isBvn ? "dateOfBirth" : "birthdate");
-        var providerPhotoValue = GetPropertyValue(profile, isBvn ? "base64Image" : "photo");
-
+        var lastName = GetPropertyValue(profile, isBvn ? "lastName" : "surname");
+        var dateOfBirthValue = GetPropertyValue(profile, isBvn ? "dateOfBirth" : "birthdate");
+        var photoValue = GetPropertyValue(profile, isBvn ? "base64Image" : "photo");
         if (string.IsNullOrWhiteSpace(firstName)
-            || string.IsNullOrWhiteSpace(surname)
-            || string.IsNullOrWhiteSpace(birthDateValue)
-            || string.IsNullOrWhiteSpace(providerPhotoValue))
+            || string.IsNullOrWhiteSpace(lastName)
+            || string.IsNullOrWhiteSpace(dateOfBirthValue)
+            || string.IsNullOrWhiteSpace(photoValue))
         {
-            return VerificationFailed($"Veripine's {identityType} record is missing required identity or photo data.");
-        }
-
-        var idName = $"{firstName} {surname}";
-        if (!string.Equals(NormalizeName(idName), NormalizeName(submission.Name), StringComparison.OrdinalIgnoreCase))
-        {
-            return VerificationFailed($"The submitted name does not match the {identityType} record.");
+            return new IdentityProfileSearchResult(null, $"The {identityType} record is missing required profile or photo data.");
         }
 
         if (!DateOnly.TryParseExact(
-                birthDateValue,
-            ["dd-MMM-yyyy", "dd-MM-yyyy"],
+                dateOfBirthValue,
+                ["dd-MMM-yyyy", "dd-MM-yyyy"],
                 CultureInfo.InvariantCulture,
                 DateTimeStyles.None,
-                out var ninDateOfBirth)
-            || ninDateOfBirth != submission.DateOfBirth)
+                out var dateOfBirth))
         {
-            return VerificationFailed($"The submitted date of birth does not match the {identityType} record.");
+            return new IdentityProfileSearchResult(null, $"The date of birth in the {identityType} record has an unsupported format.");
         }
 
-        byte[] ninPhoto;
+        byte[] photo;
         try
         {
-            ninPhoto = Convert.FromBase64String(providerPhotoValue);
+            photo = Convert.FromBase64String(photoValue);
         }
         catch (FormatException)
         {
-            return VerificationFailed($"Veripine returned an invalid {identityType} photo.");
+            return new IdentityProfileSearchResult(null, $"The provider returned an invalid {identityType} photo.");
         }
 
-        if (ninPhoto.Length == 0)
+        if (photo.Length == 0)
         {
-            return VerificationFailed($"The {identityType} photo is empty.");
+            return new IdentityProfileSearchResult(null, $"The {identityType} photo is empty.");
         }
 
-        if (ninPhoto.Length > 5_000_000)
+        if (photo.Length > 5_000_000)
         {
-            return VerificationFailed($"The {identityType} photo exceeds the supported image size.");
+            return new IdentityProfileSearchResult(null, $"The {identityType} photo exceeds the supported size.");
         }
 
-        if (!HasSupportedImageSignature(ninPhoto) || !HasSupportedImageSignature(submission.Photo))
+        if (!HasSupportedImageSignature(photo))
         {
-            return VerificationFailed("Both photos must be valid JPEG or PNG images.");
+            return new IdentityProfileSearchResult(null, $"The provider returned an unsupported {identityType} photo format.");
         }
 
-        if (!await HasSingleFace(submission.Photo))
-        {
-            return VerificationFailed("The submitted photo must contain exactly one detectable face.");
-        }
-
-        _logger.LogInformation(
-            "Comparing submitted and provider {IdentityType} photos with Rekognition.",
-            identityType);
-        var comparison = await _rekognition.CompareFacesAsync(new CompareFacesRequest
-        {
-            SourceImage = new Image { Bytes = new MemoryStream(ninPhoto) },
-            TargetImage = new Image { Bytes = new MemoryStream(submission.Photo) },
-            SimilarityThreshold = _options.FaceComparisonThreshold
-        });
-
-        var bestMatch = comparison.FaceMatches?
-            .OrderByDescending(match => match.Similarity)
-            .FirstOrDefault();
-        if (bestMatch is null)
-        {
-            return VerificationFailed($"The submitted photo does not match the {identityType} photo.");
-        }
-
-        return new EntityVerificationResult
-        {
-            status = VerificationStatus.Verified,
-            message = $"Verification successful. {identityType} name, date of birth, and face were successfully verified."
-        };
+        return new IdentityProfileSearchResult(
+            new IdentityProfileResult(firstName, lastName, dateOfBirth, photo),
+            null);
     }
 
-    private async Task<bool> HasSingleFace(byte[] imageBytes)
-    {
-        var detected = await _rekognition.DetectFacesAsync(new DetectFacesRequest
-        {
-            Image = new Image { Bytes = new MemoryStream(imageBytes) }
-        });
-
-        return detected.FaceDetails?.Count == 1
-            && detected.FaceDetails[0].Confidence >= 80f;
-    }
-
-    private static string NormalizeName(string name) =>
-        string.Join(' ', name.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-
-    // Checks the image signature before sending it to Rekognition:
+    // Checks that the provider returned a JPEG or PNG image:
     // JPEG: FF D8 FF
     // PNG: 89 50 4E 47 0D 0A 1A 0A
     private static bool HasSupportedImageSignature(byte[] bytes) =>
@@ -213,9 +159,4 @@ public class VeripineUserVerificationProvider : IUserVerificationProvider
         return true;
     }
 
-    private static EntityVerificationResult VerificationFailed(string message) => new()
-    {
-        status = VerificationStatus.Failed,
-        message = message
-    };
 }
