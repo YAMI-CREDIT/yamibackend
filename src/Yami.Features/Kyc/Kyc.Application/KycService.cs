@@ -78,8 +78,10 @@ public class KycService : IKycService
             var userService = scope.ServiceProvider.GetRequiredService<IUserService>();
             await userService.SetVerified(
                 userId,
-                true,
-                cached.DateOfBirth.ToString("dd-MM-yyyy", CultureInfo.InvariantCulture));
+                cached.DateOfBirth.ToString("dd-MM-yyyy", CultureInfo.InvariantCulture),
+                verification.identityType,
+                verification.identityNumber,
+                $"{cached.FirstName.Trim()} {cached.LastName.Trim()}");
         }
 
         return new KycVerificationResult
@@ -150,7 +152,12 @@ public class KycService : IKycService
             return new IdentitySearchOutcome(null, "A verification is already in progress. Please try again shortly.");
         }
 
-        var cachedSearch = new CachedIdentitySearch(userId, profile.DateOfBirth, profile.Photo);
+        var cachedSearch = new CachedIdentitySearch(
+            userId,
+            profile.FirstName,
+            profile.LastName,
+            profile.DateOfBirth,
+            profile.Photo);
         var cacheKey = $"kyc:identity-search:{searchId:N}";
         try
         {
@@ -260,6 +267,8 @@ public class KycService : IKycService
 
     private sealed record CachedIdentitySearch(
         Guid UserId,
+        string FirstName,
+        string LastName,
         DateOnly DateOfBirth,
         byte[] Photo);
 
