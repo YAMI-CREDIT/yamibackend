@@ -151,10 +151,38 @@ public class KycService : IKycService
         }
 
         var cachedSearch = new CachedIdentitySearch(userId, profile.DateOfBirth, profile.Photo);
-        await _redis.GetDatabase().StringSetAsync(
-            $"kyc:identity-search:{searchId:N}",
-            JsonSerializer.Serialize(cachedSearch),
-            TimeSpan.FromMinutes(10));
+        var cacheKey = $"kyc:identity-search:{searchId:N}";
+        try
+        {
+            var stored = await _redis.GetDatabase().StringSetAsync(
+                cacheKey,
+                JsonSerializer.Serialize(cachedSearch),
+                TimeSpan.FromMinutes(10));
+
+            if (stored)
+            {
+                _logger.LogInformation(
+                    "Stored identity search {SearchId} in Redis for user {UserId} with a 10-minute TTL.",
+                    searchId,
+                    userId);
+            }
+            else
+            {
+                _logger.LogWarning(
+                    "Redis did not store identity search {SearchId} for user {UserId}.",
+                    searchId,
+                    userId);
+            }
+        }
+        catch (Exception exception)
+        {
+            _logger.LogError(
+                exception,
+                "Failed to store identity search {SearchId} in Redis for user {UserId}.",
+                searchId,
+                userId);
+            throw;
+        }
 
         return new IdentitySearchOutcome(
             new IdentitySearchResult(
@@ -181,17 +209,47 @@ public class KycService : IKycService
             return value
             """;
 
-        var result = await _redis.GetDatabase().ScriptEvaluateAsync(
-            takeIdentitySearchScript,
-            new RedisKey[] { $"kyc:identity-search:{searchId:N}" },
-            new RedisValue[] { userId.ToString() });
-
-        if (result.IsNull)
+        try
         {
-            return null;
-        }
+            var result = await _redis.GetDatabase().ScriptEvaluateAsync(
+                takeIdentitySearchScript,
+                new RedisKey[] { $"kyc:identity-search:{searchId:N}" },
+                new RedisValue[] { userId.ToString() });
 
-        return JsonSerializer.Deserialize<CachedIdentitySearch>((string)result!);
+            if (result.IsNull)
+            {
+                _logger.LogDebug(
+                    "Redis identity search cache miss for search {SearchId} and user {UserId}; it may be expired, consumed, or owned by another user.",
+                    searchId,
+                    userId);
+                return null;
+            }
+
+            var cached = JsonSerializer.Deserialize<CachedIdentitySearch>((string)result!);
+            if (cached is null)
+            {
+                _logger.LogWarning(
+                    "Redis returned an empty identity search payload for search {SearchId} and user {UserId}.",
+                    searchId,
+                    userId);
+                return null;
+            }
+
+            _logger.LogInformation(
+                "Retrieved and consumed identity search {SearchId} from Redis for user {UserId}.",
+                searchId,
+                userId);
+            return cached;
+        }
+        catch (Exception exception)
+        {
+            _logger.LogError(
+                exception,
+                "Failed to retrieve identity search {SearchId} from Redis for user {UserId}.",
+                searchId,
+                userId);
+            throw;
+        }
     }
 
     private static bool HasSupportedImageSignature(byte[] bytes) =>
