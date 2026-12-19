@@ -1,9 +1,10 @@
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 using System.Globalization;
+using System.Text.Json;
+using StackExchange.Redis;
 
 public class KycService : IKycService
 {
@@ -12,8 +13,7 @@ public class KycService : IKycService
     private readonly ILogger<KycService> _logger;
     private readonly IUserVerificationProvider _userVerificationProvider;
     private readonly IRekognitionProvider _rekognitionProvider;
-    private readonly IMemoryCache _searchCache;
-    private readonly object _searchCacheLock = new();
+    private readonly IConnectionMultiplexer _redis;
 
     public KycService(
         KycDbContext db,
@@ -21,14 +21,14 @@ public class KycService : IKycService
         ILogger<KycService> logger,
         IUserVerificationProvider userVerificationProvider,
         IRekognitionProvider rekognitionProvider,
-        IMemoryCache searchCache)
+        IConnectionMultiplexer redis)
     {
         _db = db;
         _scopeFactory = scopeFactory;
         _logger = logger;
         _userVerificationProvider = userVerificationProvider;
         _rekognitionProvider = rekognitionProvider;
-        _searchCache = searchCache;
+        _redis = redis;
     }
 
     public Task<IdentitySearchOutcome> SearchUserNin(Guid userId, string identityNumber) =>
@@ -42,7 +42,7 @@ public class KycService : IKycService
         Guid searchId,
         byte[] photo)
     {
-        var cached = TakeIdentitySearch(userId, searchId);
+        var cached = await TakeIdentitySearch(userId, searchId);
         if (cached is null)
         {
             return null;
@@ -51,7 +51,7 @@ public class KycService : IKycService
         var hasSingleFace = HasSupportedImageSignature(photo)
             && await _rekognitionProvider.HasSingleFace(photo);
         var matched = hasSingleFace
-            && await _rekognitionProvider.FacesMatch(cached.Profile.Photo, photo);
+            && await _rekognitionProvider.FacesMatch(cached.Photo, photo);
         var status = matched ? VerificationStatus.Verified : VerificationStatus.Failed;
 
         var verification = await _db.KycVerifications
@@ -79,7 +79,7 @@ public class KycService : IKycService
             await userService.SetVerified(
                 userId,
                 true,
-                cached.Profile.DateOfBirth.ToString("dd-MM-yyyy", CultureInfo.InvariantCulture));
+                cached.DateOfBirth.ToString("dd-MM-yyyy", CultureInfo.InvariantCulture));
         }
 
         return new KycVerificationResult
@@ -150,9 +150,10 @@ public class KycService : IKycService
             return new IdentitySearchOutcome(null, "A verification is already in progress. Please try again shortly.");
         }
 
-        _searchCache.Set(
+        var cachedSearch = new CachedIdentitySearch(userId, profile.DateOfBirth, profile.Photo);
+        await _redis.GetDatabase().StringSetAsync(
             $"kyc:identity-search:{searchId:N}",
-            new CachedIdentitySearch(userId, identityType, identityNumber, profile),
+            JsonSerializer.Serialize(cachedSearch),
             TimeSpan.FromMinutes(10));
 
         return new IdentitySearchOutcome(
@@ -165,21 +166,32 @@ public class KycService : IKycService
             null);
     }
 
-    private CachedIdentitySearch? TakeIdentitySearch(Guid userId, Guid searchId)
+    private async Task<CachedIdentitySearch?> TakeIdentitySearch(Guid userId, Guid searchId)
     {
-        lock (_searchCacheLock)
-        {
-            var cacheKey = $"kyc:identity-search:{searchId:N}";
-            if (!_searchCache.TryGetValue<CachedIdentitySearch>(cacheKey, out var cached)
-                || cached is null
-                || cached.UserId != userId)
-            {
-                return null;
-            }
+        const string takeIdentitySearchScript = """
+            local value = redis.call('GET', KEYS[1])
+            if not value then
+                return nil
+            end
+            local cached = cjson.decode(value)
+            if cached.UserId ~= ARGV[1] then
+                return nil
+            end
+            redis.call('DEL', KEYS[1])
+            return value
+            """;
 
-            _searchCache.Remove(cacheKey);
-            return cached;
+        var result = await _redis.GetDatabase().ScriptEvaluateAsync(
+            takeIdentitySearchScript,
+            new RedisKey[] { $"kyc:identity-search:{searchId:N}" },
+            new RedisValue[] { userId.ToString() });
+
+        if (result.IsNull)
+        {
+            return null;
         }
+
+        return JsonSerializer.Deserialize<CachedIdentitySearch>((string)result!);
     }
 
     private static bool HasSupportedImageSignature(byte[] bytes) =>
@@ -190,9 +202,8 @@ public class KycService : IKycService
 
     private sealed record CachedIdentitySearch(
         Guid UserId,
-        string IdentityType,
-        string IdentityNumber,
-        IdentityProfileResult Profile);
+        DateOnly DateOfBirth,
+        byte[] Photo);
 
     public async Task<KycVerificationResult> VerifyBusinessCac(
         Guid businessId, string cacNumber)

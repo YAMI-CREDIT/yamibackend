@@ -3,6 +3,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Amazon;
 using Amazon.Rekognition;
+using StackExchange.Redis;
 
 public static class KycModule
 {
@@ -24,7 +25,15 @@ public static class KycModule
         services.AddDbContext<KycDbContext>(options =>
             options.UseNpgsql(connectionString));
 
-        services.AddMemoryCache();
+        var redisConnectionString = configuration["REDIS_CONNECTION_STRING"]
+            ?? Environment.GetEnvironmentVariable("REDIS_CONNECTION_STRING");
+        if (string.IsNullOrWhiteSpace(redisConnectionString))
+        {
+            throw new InvalidOperationException("REDIS_CONNECTION_STRING is not configured.");
+        }
+
+        services.AddSingleton<IConnectionMultiplexer>(
+            _ => ConnectionMultiplexer.Connect(redisConnectionString));
         services.Configure<KycOptions>(configuration.GetSection("Kyc"));
         services.Configure<RekognitionOptions>(configuration.GetSection("Kyc"));
         services.AddHttpClient<IUserVerificationProvider, VeripineUserVerificationProvider>();
