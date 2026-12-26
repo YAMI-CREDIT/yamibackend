@@ -2,6 +2,7 @@ using Asp.Versioning;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
 
 [ApiController]
 [ApiVersion("1.0")]
@@ -11,22 +12,32 @@ public class UpdateInstallmentsController : ControllerBase
     private readonly IAgreementService _agreementService;
     private readonly IUserService _userService;
     private readonly IAgreementNotificationService _agreementNotificationService;
+    private readonly ILogger<UpdateInstallmentsController> _logger;
 
     public UpdateInstallmentsController(
         IAgreementService agreementService,
         IUserService userService,
-        IAgreementNotificationService agreementNotificationService)
+        IAgreementNotificationService agreementNotificationService,
+        ILogger<UpdateInstallmentsController> logger)
     {
         _agreementService = agreementService;
         _userService = userService;
         _agreementNotificationService = agreementNotificationService;
+        _logger = logger;
     }
 
     [HttpPost("pay")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
-    public async Task<IActionResult> PayInstallment([FromBody] InstallmentPaymentRequest request)
+    public async Task<IActionResult> PayInstallment(
+        [FromBody] InstallmentPaymentRequest request,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey)
     {
+        if (!string.IsNullOrEmpty(idempotencyKey))
+        {
+            _logger.LogDebug("Idempotency-Key {IdempotencyKey} received on PayInstallment.", idempotencyKey);
+        }
+
         var sub = User.FindFirst("sub")?.Value;
         if (string.IsNullOrWhiteSpace(sub))
         {
@@ -120,8 +131,15 @@ public class UpdateInstallmentsController : ControllerBase
     [HttpPost("unpay")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
-    public async Task<IActionResult> UnpayInstallment([FromBody] InstallmentPaymentRequest request)
+    public async Task<IActionResult> UnpayInstallment(
+        [FromBody] InstallmentPaymentRequest request,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey)
     {
+        if (!string.IsNullOrEmpty(idempotencyKey))
+        {
+            _logger.LogDebug("Idempotency-Key {IdempotencyKey} received on UnpayInstallment.", idempotencyKey);
+        }
+
         var sub = User.FindFirst("sub")?.Value;
         if (string.IsNullOrWhiteSpace(sub))
         {
@@ -170,8 +188,14 @@ public class UpdateInstallmentsController : ControllerBase
     [Authorize]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     public async Task<IActionResult> ConfirmInstallmentPayment(
-        [FromBody] InstallmentPaymentRequest request)
+        [FromBody] InstallmentPaymentRequest request,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey)
     {
+        if (!string.IsNullOrEmpty(idempotencyKey))
+        {
+            _logger.LogDebug("Idempotency-Key {IdempotencyKey} received on ConfirmInstallmentPayment.", idempotencyKey);
+        }
+
         var sub = User.FindFirst("sub")?.Value;
         if (string.IsNullOrWhiteSpace(sub))
         {

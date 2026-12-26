@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Asp.Versioning;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 
 [ApiController]
 [ApiVersion("1.0")]
@@ -10,18 +11,29 @@ public class RegisterUserController : ControllerBase
 {
     private readonly IUserService _userService;
     private readonly IBusinessService _businessService;
+    private readonly ILogger<RegisterUserController> _logger;
 
-    public RegisterUserController(IUserService userService, IBusinessService businessService)
+    public RegisterUserController(
+        IUserService userService,
+        IBusinessService businessService,
+        ILogger<RegisterUserController> logger)
     {
         _userService = userService;
         _businessService = businessService;
+        _logger = logger;
     }
     
     [HttpPost]
     [Authorize(Policy = "RegistrationToken")]
     [ProducesResponseType(typeof(RegisterUserResponse), StatusCodes.Status201Created)]
-    public async Task<IActionResult> Register([FromBody] RegisterUserRequest request)
+    public async Task<IActionResult> Register(
+        [FromBody] RegisterUserRequest request,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey)
     {
+        if (!string.IsNullOrEmpty(idempotencyKey))
+        {
+            _logger.LogDebug("Idempotency-Key {IdempotencyKey} received on Register.", idempotencyKey);
+        }
 
         // DEBUG: To see every item returned from cognito during authentication verification    
         // foreach (var claim in User.Claims)

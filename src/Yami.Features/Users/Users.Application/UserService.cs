@@ -148,22 +148,33 @@ public class UserService : IUserService
                 && i.expiresAt > DateTime.UtcNow);
     }
 
-    // Flips the user's final verification outcome. Returns false if the user
-    // doesn't exist. The Kyc module calls this with the provider's result.
-    public async Task<bool> SetVerified(Guid id, bool verified)
+    // Marks the user as verified and stores the provider confirmed identity data.
+    public async Task SetVerified(
+        Guid id,
+        string dateOfBirth,
+        string identityType,
+        string identityNumber,
+        string name)
     {
         var user = await _db.Users.FindAsync(id);
         if (user is null)
         {
-            return false;
+            _logger.LogWarning(
+                "Cannot mark user {UserId} as verified because no user record was found.",
+                id);
+            return;
         }
 
-        user.verified = verified;
+        user.verified = true;
+        user.dateOfBirth = dateOfBirth;
+        user.identityType = identityType;
+        user.identityNumber = identityNumber;
+        user.name = name;
+
         await _db.SaveChangesAsync();
         _logger.LogInformation(
-            "Verification state updated for user {UserId}.",
+            "Verification state updated for user {UserId}. Date of birth, identity type, identity number, and name were set.",
             id);
-        return true;
     }
 
     // Creates an invitation for a counterparty who is not yet registered.

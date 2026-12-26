@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Asp.Versioning;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 using System.Text.RegularExpressions;
 
 [ApiController]
@@ -10,13 +11,15 @@ using System.Text.RegularExpressions;
 public class InviteUsersController : ControllerBase
 {
     private readonly IUserService _userService;
+    private readonly ILogger<InviteUsersController> _logger;
 
     // Nigerian numbers in international format: +234 followed by 10 digits (e.g. +2348012345678).
     private static readonly Regex PhoneRegex = new(@"^\+234\d{10}$", RegexOptions.Compiled);
 
-    public InviteUsersController(IUserService userService)
+    public InviteUsersController(IUserService userService, ILogger<InviteUsersController> logger)
     {
         _userService = userService;
+        _logger = logger;
     }
 
     // Invites a user by phone. The inviter is the
@@ -24,8 +27,15 @@ public class InviteUsersController : ControllerBase
     [HttpPost("invite/by-phone")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status201Created)]
-    public async Task<IActionResult> InviteByPhone([FromBody] InviteByPhoneRequest request)
+    public async Task<IActionResult> InviteByPhone(
+        [FromBody] InviteByPhoneRequest request,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey)
     {
+        if (!string.IsNullOrEmpty(idempotencyKey))
+        {
+            _logger.LogDebug("Idempotency-Key {IdempotencyKey} received on InviteByPhone.", idempotencyKey);
+        }
+
         var sub = User.FindFirst("sub")?.Value;
 
         if (string.IsNullOrWhiteSpace(sub))
@@ -65,8 +75,15 @@ public class InviteUsersController : ControllerBase
     [HttpPost("invite/by-email")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status201Created)]
-    public async Task<IActionResult> InviteByEmail([FromBody] InviteByEmailRequest request)
+    public async Task<IActionResult> InviteByEmail(
+        [FromBody] InviteByEmailRequest request,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey)
     {
+        if (!string.IsNullOrEmpty(idempotencyKey))
+        {
+            _logger.LogDebug("Idempotency-Key {IdempotencyKey} received on InviteByEmail.", idempotencyKey);
+        }
+
         var sub = User.FindFirst("sub")?.Value;
 
         if (string.IsNullOrWhiteSpace(sub))

@@ -2,8 +2,11 @@
 // the provider or the DbContext directly.
 public interface IKycService
 {
-    Task<KycVerificationResult> VerifyEntity(
-        Guid entityId, string entityType, string identityType, string identityNumber);
+    Task<IdentitySearchOutcome> SearchUserNin(Guid userId, string identityNumber);
+    Task<IdentitySearchOutcome> SearchUserBvn(Guid userId, string identityNumber);
+    Task<KycVerificationResult?> VerifyPhoto(Guid userId, Guid searchId, byte[] photo);
+    Task<KycVerificationResult> VerifyBusinessCac(
+        Guid businessId, string cacNumber);
     Task<KycVerification?> GetStatus(Guid entityId, string entityType);
 }
 
@@ -14,3 +17,14 @@ public class KycVerificationResult
     public VerificationStatus status { get; set; }
     public string? message { get; set; }
 }
+
+public sealed record IdentitySearchResult(
+    Guid SearchId,
+    string IdentityType,
+    string FirstName,
+    string LastName,
+    DateOnly DateOfBirth);
+
+public sealed record IdentitySearchOutcome(
+    IdentitySearchResult? Result,
+    string? Message);
